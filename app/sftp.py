@@ -1,5 +1,4 @@
-"""SFTP upload / download. One connection per request; paths are confined to the base directory."""
-import datetime as dt
+"""SFTP backend (保存先 SFTP). One connection per request; paths are confined to the base directory."""
 import io
 import logging
 import posixpath
@@ -8,9 +7,9 @@ from contextlib import contextmanager
 
 import paramiko
 
-from .config import Config, SftpConfig
+from .config import SftpConfig
 from .errors import ApiError
-from .files import safe_filename
+from .storage import resolve  # noqa: F401  (kept importable from here)
 
 log = logging.getLogger(__name__)
 
@@ -54,16 +53,6 @@ def base_dir(sftp, cfg: SftpConfig) -> str:
     return posixpath.normpath(sftp.normalize(cfg.base_dir or '.'))
 
 
-def resolve(base: str, path, filename) -> str:
-    """Remote path of `path/filename` (relative to the base directory); refuses anything outside it."""
-    name = safe_filename(filename)
-    folder = str(path or '')
-    full = posixpath.normpath(posixpath.join(base, folder, name))
-    if full != base and not full.startswith(base.rstrip('/') + '/'):
-        raise ApiError(f'Path is outside the allowed directory: {posixpath.join(folder, name)}', 403)
-    return full
-
-
 def makedirs(sftp, path: str) -> None:
     parts, current = [p for p in path.split('/') if p], '/' if path.startswith('/') else ''
     for part in parts:
@@ -75,69 +64,44 @@ def makedirs(sftp, path: str) -> None:
             sftp.mkdir(current)
 
 
-def _now() -> str:
-    return dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+class SftpStore:
+    """The storage operations (see storage.py) on an open SFTP session."""
 
+    def __init__(self, sftp, cfg: SftpConfig):
+        self.sftp, self.cfg = sftp, cfg
 
-def upload(cfg: Config, files: list) -> list:
-    """Uploads `[(name, bytes)]` into a new folder `<base>/<YYYYmmddHHMMSS.fff>`."""
-    if not files:
-        raise ApiError('ファイルデータは必須です。')
-    if len(files) > cfg.max_files:
-        raise ApiError(f'Too many files (max {cfg.max_files})')
-    folder = dt.datetime.now().strftime('%Y%m%d%H%M%S.%f')[:-3]
-    results = []
-    with connect(cfg.sftp) as sftp:
-        base = base_dir(sftp, cfg.sftp)
-        remote_dir = posixpath.join(base, folder)
+    def base(self) -> str:
+        return base_dir(self.sftp, self.cfg)
+
+    def makedirs(self, path: str) -> None:
+        makedirs(self.sftp, path)
+
+    def put(self, remote: str, data: bytes) -> None:
         try:
-            makedirs(sftp, remote_dir)
-        except OSError as err:
-            log.error('Could not create %s: %s', remote_dir, err)
-            raise ApiError(f'Could not create the remote directory: {err.strerror or err}', 502) from None
-        for name, data in files:
-            remote = posixpath.join(remote_dir, name)
-            try:
-                sftp.putfo(io.BytesIO(data), remote, file_size=len(data), confirm=True)
-                results.append({'filename': name, 'remote': remote, 'path': folder,
-                                'msg': f'「{_now()}」転送完了。'})
-            except (OSError, paramiko.SSHException) as err:
-                log.warning('Upload failed %s: %s', remote, err)
-                results.append({'filename': name, 'path': folder, 'msg': str(err)})
-    return results
+            self.sftp.putfo(io.BytesIO(data), remote, file_size=len(data), confirm=True)
+        except paramiko.SSHException as err:
+            raise OSError(str(err)) from None
+
+    def size(self, remote: str) -> int:
+        st = self.sftp.stat(remote)
+        if not stat.S_ISREG(st.st_mode):
+            raise IsADirectoryError(f'Not a file: {remote}')
+        return st.st_size
+
+    def delete(self, remote: str) -> None:
+        self.sftp.remove(remote)
+
+    def get(self, remote: str) -> bytes:
+        buf = io.BytesIO()
+        try:
+            self.sftp.getfo(remote, buf)
+        except paramiko.SSHException as err:
+            raise OSError(str(err)) from None
+        return buf.getvalue()
 
 
-def download(cfg: Config, items: list) -> list:
-    """`[{filename, remote, data: bytes | None, msg}]` for `[{filename, path}]`."""
-    if not isinstance(items, list) or not items:
-        raise ApiError('ファイルデータは必須です。')
-    if len(items) > cfg.max_files:
-        raise ApiError(f'Too many files (max {cfg.max_files})')
-    results, total = [], 0
-    with connect(cfg.sftp) as sftp:
-        base = base_dir(sftp, cfg.sftp)
-        targets = []
-        for item in items:
-            if not isinstance(item, dict):
-                raise ApiError('files must be a list of {filename, path}')
-            targets.append(resolve(base, item.get('path'), item.get('filename')))  # all checked before reading
-        for remote in targets:
-            name = posixpath.basename(remote)
-            out = {'filename': name, 'remote': posixpath.relpath(remote, base), 'data': None}
-            try:
-                st = sftp.stat(remote)
-                if not stat.S_ISREG(st.st_mode):
-                    raise IsADirectoryError(f'Not a file: {out["remote"]}')
-                total += st.st_size
-                if total > cfg.max_download:
-                    raise ApiError(f'Download is too large (max {cfg.max_download // 1024 // 1024} MB)', 413)
-                buf = io.BytesIO()
-                sftp.getfo(remote, buf)
-                out['data'] = buf.getvalue()
-                out['msg'] = f'「{_now()}」ダウンロード完了。'
-            except FileNotFoundError:
-                out['msg'] = f'File not found: {out["remote"]}'
-            except (OSError, paramiko.SSHException) as err:
-                out['msg'] = str(err)
-            results.append(out)
-    return results
+@contextmanager
+def open_sftp(cfg: SftpConfig):
+    # `connect` is looked up when called, so tests can replace it
+    with connect(cfg) as sftp:
+        yield SftpStore(sftp, cfg)

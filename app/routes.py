@@ -1,4 +1,5 @@
-"""HTTP endpoints. Request formats are the original ones; the SFTP account is never taken from them."""
+"""HTTP endpoints. Request formats are the original ones (/putsftp, /getsftp, whatever the 保存先); the file
+server account is never taken from them."""
 import base64
 import datetime as dt
 import io
@@ -8,7 +9,7 @@ from flask import Blueprint, current_app, g, jsonify, render_template, request, 
 
 from .errors import ApiError
 from .files import decode_base64, make_zip, safe_filename
-from .sftp import download, upload
+from .storage import download, upload
 
 bp = Blueprint('file', __name__)
 
@@ -18,7 +19,7 @@ def _truthy(v) -> bool:
 
 
 def _config():
-    """SFTP account of the user's tenant (サーバー情報 > ファイルサーバー), or of the environment."""
+    """File server of the user's tenant (サーバー情報 > ファイルサーバー), or of the environment."""
     user = getattr(g, 'user', None) or {}
     return current_app.config['TENANTS'].config_for(user.get('tenant'))
 
@@ -103,3 +104,33 @@ def getsftp():
     if len(results) == 1:
         return jsonify(results[0])
     return jsonify({'filename': None, 'data': results, 'msg': done})
+
+
+def _internal_ok() -> bool:
+    import hmac
+    secret = current_app.config['FILE'].internal_secret
+    given = request.headers.get('X-Internal-Secret', '')
+    return len(secret) >= 16 and hmac.compare_digest(given.encode(), secret.encode())
+
+
+@bp.post('/internal/files/<tenant>/<op>')
+def internal_files(tenant, op):
+    """Files of the records of screens (the API server: be util/RecordFiles.ts), whatever the 保存先.
+
+    put {path, data (base64)} -> {path, size};  get {path} -> {path, size, data};  delete {paths} -> [{path, deleted}]
+    `path` is relative to the 保存先フォルダ: `<page id>/<record id>/<field>/<key>`.
+    """
+    from .storage import delete_at, get_at, put_at
+    if not _internal_ok():
+        raise ApiError('Forbidden', 403)
+    cfg = current_app.config['TENANTS'].config_for(tenant)
+    data = _json()
+    if op == 'put':
+        name = str(data.get('path') or '')
+        return jsonify(put_at(cfg, name, decode_base64(data.get('data'), name)))
+    if op == 'get':
+        content = get_at(cfg, str(data.get('path') or ''))
+        return jsonify({'path': data.get('path'), 'size': len(content), 'data': base64.b64encode(content).decode()})
+    if op == 'delete':
+        return jsonify(delete_at(cfg, data.get('paths') or []))
+    raise ApiError('Unknown operation', 404)
