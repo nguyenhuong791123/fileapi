@@ -52,7 +52,7 @@ def test_each_tenant_has_its_own_server(monkeypatch, tmp_path):
 
 
 def test_unsupported_protocol(monkeypatch, tmp_path):
-    client, _ = tenant_client(monkeypatch, tmp_path, lambda t: {'file': {**EDU['file'], 'protocol': 'ftp'}})
+    client, _ = tenant_client(monkeypatch, tmp_path, lambda t: {'file': {**EDU['file'], 'protocol': 'webdav'}})
     assert put(client, 'edu').status_code == 501
 
 

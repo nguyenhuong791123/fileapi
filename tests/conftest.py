@@ -58,6 +58,9 @@ class FakeSFTP:
         with open(self._local(remote), 'wb') as f:
             f.write(fl.read())
 
+    def remove(self, p):
+        os.remove(self._local(p))
+
     def getfo(self, remote, buf):
         with open(self._local(remote), 'rb') as f:
             buf.write(f.read())

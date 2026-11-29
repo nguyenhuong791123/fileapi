@@ -1,9 +1,11 @@
-"""SFTP account of each tenant, from the API server (サーバー情報 > ファイルサーバー of the tenant DB).
+"""File server of each tenant, from the API server (サーバー情報 > ファイルサーバー of the tenant DB).
 
 be `GET /internal/file-servers/<tenant>` (header X-Internal-Secret) returns the tenant's file server:
-`{"file": {protocol, host, port, username, password}}` (null when not set), cached for
-`SERVER_SETTINGS_TTL` seconds. Host key checking, the base directory, the private key and the timeout
-stay global settings (SFTP_*). Without `SERVER_SETTINGS_URI` the SFTP_* account is used for every tenant.
+`{"file": {protocol, host, port, username, password, database, encryption}}` (null when not set),
+cached for `SERVER_SETTINGS_TTL` seconds. protocol is the 保存先: db / ftp / ftps / sftp / s3; database
+is the folder the files go below (else SFTP_BASE_DIR). Host key checking, the private key and the timeout
+stay global settings (SFTP_*). Without `SERVER_SETTINGS_URI` the SFTP_* account (FILE_PROTOCOL) is used
+for every tenant.
 """
 import dataclasses
 import json
@@ -14,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .config import Config
+from .config import DEFAULT_PORTS, PROTOCOLS, Config
 from .errors import ApiError
 
 log = logging.getLogger(__name__)
@@ -44,7 +46,7 @@ class TenantServers:
             raise ApiError('File server settings are not available', 503) from None
 
     def config_for(self, tenant) -> Config:
-        """The configuration with the tenant's SFTP account."""
+        """The configuration with the tenant's file server."""
         if not self.cfg.settings_uri:
             return self.cfg
         if not tenant or not TENANT.match(str(tenant)):
@@ -55,14 +57,26 @@ class TenantServers:
             if hit and hit[0] > now:
                 return hit[1]
         f = (self._fetch(str(tenant)) or {}).get('file')
-        if not isinstance(f, dict) or not f.get('host'):
-            sftp = dataclasses.replace(self.cfg.sftp, host='', username='', password='')   # not configured: 503
-        elif str(f.get('protocol') or 'sftp').lower() != 'sftp':
-            raise ApiError(f"File server protocol {f.get('protocol')} is not supported (SFTP only)", 501)
+        protocol = str((f or {}).get('protocol') or 'sftp').lower() if isinstance(f, dict) else 'sftp'
+        if isinstance(f, dict) and protocol not in PROTOCOLS:
+            raise ApiError(f"File server protocol {f.get('protocol')} is not supported", 501)
+        if not isinstance(f, dict) or (protocol != 'db' and not f.get('host')):
+            sftp = dataclasses.replace(self.cfg.sftp, protocol='sftp', host='', username='', password='')  # not set: 503
         else:
-            sftp = dataclasses.replace(self.cfg.sftp, host=str(f['host']), port=int(f.get('port') or 22),
-                                       username=str(f.get('username') or ''), password=str(f.get('password') or ''),
-                                       private_key_file='', private_key_passphrase='')
+            try:
+                port = int(f.get('port') or 0) or DEFAULT_PORTS[protocol]
+            except (TypeError, ValueError):
+                port = DEFAULT_PORTS[protocol]
+            try:
+                encryption = int(f.get('encryption') or 0)
+            except (TypeError, ValueError):
+                encryption = 0
+            sftp = dataclasses.replace(
+                self.cfg.sftp, protocol=protocol, host=str(f.get('host') or ''), port=port,
+                username=str(f.get('username') or ''), password=str(f.get('password') or ''),
+                private_key_file='', private_key_passphrase='', encryption=encryption,
+                base_dir=str(f.get('database') or '').strip() or self.cfg.sftp.base_dir,
+                store_uri=self.cfg.store_uri, tenant=str(tenant), internal_secret=self.cfg.internal_secret)
         cfg = dataclasses.replace(self.cfg, sftp=sftp)
         with self._lock:
             self._cache[tenant] = (now + max(0, self.cfg.settings_ttl), cfg)

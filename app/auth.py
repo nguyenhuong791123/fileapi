@@ -56,7 +56,9 @@ def init_auth(app: Flask, cfg: AuthConfig) -> None:
     @app.before_request
     def _authenticate():
         g.user = None
-        if request.method == 'OPTIONS' or request.path in PUBLIC_PATHS or not cfg.required:
+        # /internal/*: the API server, checked with INTERNAL_API_SECRET by the route itself
+        if request.method == 'OPTIONS' or request.path in PUBLIC_PATHS or request.path.startswith('/internal/') \
+                or not cfg.required:
             return None
         token = bearer_token()
         if not token:
